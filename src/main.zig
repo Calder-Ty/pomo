@@ -10,6 +10,16 @@ pub fn main() !void {
         .flags = 0,
     };
     posix.sigaction(posix.SIG.INT, &action, null);
+    try makeDaemon();
+    try runServer();
+}
+
+/// Make current process into a Daemon
+///
+/// This is done by puting the process into the background,
+/// Removing controlling terminals, and rerouting the stdout/stderr
+/// to /dev/null
+fn makeDaemon() !void {
     // Become background process
     if (try posix.fork() != 0) std.process.exit(0);
     _ = std.os.linux.setsid();
@@ -27,7 +37,6 @@ pub fn main() !void {
     }
     try std.posix.dup2(posix.STDIN_FILENO, posix.STDOUT_FILENO);
     try std.posix.dup2(posix.STDIN_FILENO, posix.STDERR_FILENO);
-    try runServer();
 }
 
 export fn handle_interrupt(signal: i32) void {
