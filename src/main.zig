@@ -98,7 +98,11 @@ fn runServer(io: Io, config: Config) !void {
         if (poll_fds[1].revents == linux.POLL.IN) alarm: {
             // Handle the signal
             var read_buff: [10]linux.signalfd_siginfo = undefined;
-            const n = linux.read(@as(linux.fd_t, fds.sfd), @ptrCast(&read_buff), 10 * @sizeOf(linux.signalfd_siginfo));
+            const n = linux.read(
+                @as(linux.fd_t, fds.sfd),
+                @ptrCast(&read_buff),
+                10 * @sizeOf(linux.signalfd_siginfo),
+            );
             if (linux.errno(n) != .SUCCESS) {
                 log.err("Could Not Read Signals: {t}", .{linux.errno(n)});
                 return error.SignalHandlingError;
@@ -112,16 +116,18 @@ fn runServer(io: Io, config: Config) !void {
 
             // Reset Timer
             const t = timer orelse unreachable;
-            const now = Io.Timestamp.now(io, .real).toSeconds();
+            const now = Io.Timestamp.now(io, .real);
             const status = t.status(now);
-            const secs = secs: {
-                if (status.seconds_remaining > 0) break :secs status.seconds_remaining;
-                if (status.state == .resting and status.sessions_complete % 4 != 0) {
-                    break :secs t.short_seconds;
-                } else break :secs t.long_seconds;
+            const secs: i64 = if (status.seconds_remaining > 0) secs: {
+                break :secs status.seconds_remaining;
+            } else secs: {
+                if (status.state == .working and status.sessions_complete % 4 != 0) {
+                    break :secs @truncate(@divFloor(t.short_nanoseconds, std.time.ns_per_s));
+                }
+                break :secs @truncate(@divFloor(t.long_nanoseconds, std.time.ns_per_s));
             };
             const itimerval: linux.itimerspec = .{
-                .it_value = .{ .sec = secs, .nsec = 0 },
+                .it_value = .{ .sec = secs, .nsec = status.nanosecond_part },
                 .it_interval = .{ .sec = 0, .nsec = 0 },
             };
             const res = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
@@ -177,7 +183,7 @@ fn runServer(io: Io, config: Config) !void {
                     const sfd = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
                     fds.sfd = @bitCast(@as(u32, @truncate(sfd)));
                     // Create the Timer
-                    const now = Io.Timestamp.now(io, .real).toSeconds();
+                    const now = Io.Timestamp.now(io, .real);
                     const itimerval: linux.itimerspec = .{
                         .it_value = .{ .sec = timer.?.status(now).seconds_remaining, .nsec = 0 },
                         .it_interval = .{ .sec = 0, .nsec = 0 },
@@ -191,7 +197,7 @@ fn runServer(io: Io, config: Config) !void {
             } else if (std.mem.eql(u8, "status", cmd)) {
                 log.debug("Recieved message {s}", .{msg_bfr});
                 if (timer) |t| {
-                    const status = t.status(Io.Timestamp.now(io, .real).toSeconds());
+                    const status = t.status(Io.Timestamp.now(io, .real));
                     log.debug("{any}", .{status});
                     status.serialize(w) catch {
                         _ = w.write("-2") catch continue;
