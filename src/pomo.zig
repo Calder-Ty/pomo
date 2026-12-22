@@ -23,11 +23,6 @@ pub const PomoRecord = struct {
         // Calculate the current state based off current time
         var delta = current - self.start_time;
 
-        // What session are we in?
-        if (delta < self.long_seconds) {
-            // First Session
-        }
-
         // Identify # of sessions that have passed
         var work_sessions: u8 = 0;
         var session_state = PomoState.working;
@@ -41,7 +36,6 @@ pub const PomoRecord = struct {
                 if (work_sessions % 4 != 0) time_limit = self.short_seconds;
             } else {
                 session_state = .working;
-                // Every 4 work sessions take an extra long break
                 time_limit = self.long_seconds;
             }
         }

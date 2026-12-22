@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     const config = readConfig();
 
     try becomeDaemon();
-    try runServer(init.gpa, init.io, config);
+    try runServer(init.io, config);
 }
 
 export fn handleInterrupt(signal: linux.SIG) void {
@@ -54,7 +54,7 @@ fn umask(mask: std.os.linux.mode_t) std.os.linux.mode_t {
     return @as(u32, @truncate(std.os.linux.syscall1(.umask, mask)));
 }
 
-fn runServer(gpa: Allocator, io: Io, config: Config) !void {
+fn runServer(io: Io, config: Config) !void {
     var err = linux.socket(AF.UNIX, SOCK.STREAM, 0);
     if (posix.errno(err) != .SUCCESS) return error.FailedToOpenSocket;
     const fd = @as(i32, @truncate(@as(isize, @bitCast(err))));
@@ -107,7 +107,26 @@ fn runServer(gpa: Allocator, io: Io, config: Config) !void {
             for (siginfos) |siginfo| {
                 if (siginfo.signo != @backingInt(linux.SIG.ALRM)) continue;
                 const alarm_cmd = config.alert orelse break :alarm;
-                _ = try std.process.run(gpa, io, .{ .argv = alarm_cmd });
+                _ = try std.process.spawn(io, .{ .argv = alarm_cmd });
+            }
+
+            // Reset Timer
+            const t = timer orelse unreachable;
+            const now = Io.Timestamp.now(io, .real).toSeconds();
+            const status = t.status(now);
+            const secs = secs: {
+                if (status.seconds_remaining > 0) break :secs status.seconds_remaining;
+                if (status.state == .resting and status.sessions_complete % 4 != 0) {
+                    break :secs t.short_seconds;
+                } else break :secs t.long_seconds;
+            };
+            const itimerval: linux.itimerspec = .{
+                .it_value = .{ .sec = secs, .nsec = 0 },
+                .it_interval = .{ .sec = 0, .nsec = 0 },
+            };
+            const res = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
+            if (linux.errno(res) != .SUCCESS) {
+                log.warn("Unable to set Alarm: {t}", .{linux.errno(res)});
             }
         }
 
@@ -158,9 +177,10 @@ fn runServer(gpa: Allocator, io: Io, config: Config) !void {
                     const sfd = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
                     fds.sfd = @bitCast(@as(u32, @truncate(sfd)));
                     // Create the Timer
+                    const now = Io.Timestamp.now(io, .real).toSeconds();
                     const itimerval: linux.itimerspec = .{
-                        .it_value = .{ .sec = long, .nsec = 0 },
-                        .it_interval = .{ .sec = long, .nsec = 0 },
+                        .it_value = .{ .sec = timer.?.status(now).seconds_remaining, .nsec = 0 },
+                        .it_interval = .{ .sec = 0, .nsec = 0 },
                     };
                     const res = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
                     if (linux.errno(res) != .SUCCESS) {
@@ -193,8 +213,6 @@ fn runServer(gpa: Allocator, io: Io, config: Config) !void {
                 break;
             }
         }
-
-        //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
     }
 }
 
