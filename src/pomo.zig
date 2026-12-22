@@ -3,78 +3,82 @@
 
 /// Key state of a PomoTimer, Used to calculate current status
 pub const PomoRecord = struct {
-    /// Start time of the PomoTimer
-    start_time: Io.Timestamp,
     /// Length of the work time
     long_nanoseconds: i96,
     /// Length of Resting Time
     short_nanoseconds: i96,
+    /// Current Status of the timer
+    state: PomoState,
+    /// Number of sessions
+    session_count: u32 = 0,
 
-    pub fn init(io: Io, long: i64, short: i64) PomoRecord {
-        const start_time = Io.Timestamp.now(io, .real);
+    pub fn init(long: i64, short: i64) PomoRecord {
+        // Start the timer
         return .{
-            .start_time = start_time,
+            .state = .working,
             .long_nanoseconds = long * ns_per_s,
             .short_nanoseconds = short * ns_per_s,
         };
     }
 
-    pub fn status(self: @This(), current: Io.Timestamp) PomoStatus {
-        // Calculate the current state based off current time
-        var delta = self.start_time.durationTo(current).nanoseconds;
+    pub fn start(self: *PomoRecord) error{TimerUninitialized}!linux.fd_t {
+        var mask = linux.sigemptyset();
+        linux.sigaddset(&mask, linux.SIG.ALRM);
 
-        // Identify # of sessions that have passed
-        var work_sessions: u8 = 0;
-        var session_state = PomoState.working;
-        var time_limit = self.long_nanoseconds;
-        while (delta > time_limit) {
-            delta -|= time_limit;
-            if (session_state == .working) {
-                session_state = .resting;
-                work_sessions +|= 1;
-                // Every 4 work sessions take an extra long break
-                if (work_sessions % 4 != 0) time_limit = self.short_nanoseconds;
-            } else {
-                session_state = .working;
-                time_limit = self.long_nanoseconds;
-            }
+        // Set the handler for sigalarm
+        var err = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
+        if (linux.errno(err) != .SUCCESS) {
+            log.err("Unable to set Alarm: {t}", .{linux.errno(err)});
+            return error.TimerUninitialized;
         }
-        const seconds_remaining = @as(i64, @truncate(@divFloor(
-            time_limit - delta,
-            ns_per_s,
-        )));
-        const nanosecond_part_remaining = @as(
-            i64,
-            @truncate((time_limit - delta) - seconds_remaining * ns_per_s),
-        );
-        return .{
-            .state = session_state,
-            .seconds_remaining = seconds_remaining,
-            .nanosecond_part = nanosecond_part_remaining,
-            .sessions_complete = work_sessions,
+        const sfd = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+        // Create the Timer
+        const itimerval: linux.itimerspec = .{
+            .it_value = .{
+                .sec = @truncate(@divFloor(self.long_nanoseconds, ns_per_s)),
+                .nsec = 0,
+            },
+            .it_interval = .{ .sec = 0, .nsec = 0 },
         };
+        err = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
+        if (linux.errno(err) != .SUCCESS) {
+            log.err("Unable to set Alarm: {t}", .{linux.errno(err)});
+            return error.TimerUninitialized;
+        }
+        return @bitCast(@as(u32, @truncate(sfd)));
     }
 
-    test status {
-        const io = testing.io;
-        var pomo = PomoRecord.init(io, 100, 10);
-        // To make it work, set the start time direclty
-        pomo.start_time = .zero;
+    /// Moves the state of the timer and starts timer for it
+    pub fn toggleState(self: *PomoRecord) error{TimerUninitialized}!void {
+        self.session_count += if (self.state == .working) 1 else 0;
+        self.state = if (self.state == .working) .resting else .working;
 
-        var now: Io.Timestamp = .{ .nanoseconds = 10 * ns_per_s };
-        try std.testing.expectEqual(.working, pomo.status(now).state);
-        try std.testing.expectEqual(90, pomo.status(now).seconds_remaining);
-        try std.testing.expectEqual(0, pomo.status(now).sessions_complete);
+        const sec = if (self.state == .resting and self.session_count % 4 != 0) sec: {
+            break :sec @divFloor(self.short_nanoseconds, ns_per_s);
+        } else @divFloor(self.long_nanoseconds, ns_per_s);
+        const itimerval: linux.itimerspec = .{
+            .it_value = .{ .sec = @truncate(sec), .nsec = 0 },
+            .it_interval = .{ .sec = 0, .nsec = 0 },
+        };
 
-        now = .{ .nanoseconds = 105 * ns_per_s };
-        try std.testing.expectEqual(.resting, pomo.status(now).state);
-        try std.testing.expectEqual(5, pomo.status(now).seconds_remaining);
-        try std.testing.expectEqual(1, pomo.status(now).sessions_complete);
+        const err = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
+        if (linux.errno(err) != .SUCCESS) {
+            log.err("Unable to set Alarm: {t}", .{linux.errno(err)});
+            return error.TimerUninitialized;
+        }
+    }
 
-        now = .{ .nanoseconds = 435 * ns_per_s };
-        try std.testing.expectEqual(.resting, pomo.status(now).state);
-        try std.testing.expectEqual(95, pomo.status(now).seconds_remaining);
-        try std.testing.expectEqual(4, pomo.status(now).sessions_complete);
+    pub fn status(self: PomoRecord) error{TimerUnavailable}!PomoStatus {
+        var itimerval: linux.itimerspec = undefined;
+        const err = linux.getitimer(@backingInt(linux.ITIMER.REAL), &itimerval);
+        if (linux.errno(err) != .SUCCESS) {
+            return error.TimerUnavailable;
+        }
+        return .{
+            .state = self.state,
+            .seconds_remaining = itimerval.it_value.sec,
+            .sessions_complete = self.session_count,
+        };
     }
 };
 
@@ -82,8 +86,7 @@ pub const PomoRecord = struct {
 pub const PomoStatus = struct {
     state: PomoState,
     seconds_remaining: i64,
-    nanosecond_part: i64,
-    sessions_complete: u8,
+    sessions_complete: u32,
 
     pub fn serialize(self: @This(), writer: *std.Io.Writer) !void {
         try writer.print("{d} {d} {d}", .{
@@ -98,9 +101,11 @@ const PomoState = enum(u1) { working, resting };
 
 const std = @import("std");
 const testing = std.testing;
+const linux = std.os.linux;
 
 const Io = std.Io;
 const ns_per_s = std.time.ns_per_s;
+const log = std.log.scoped(.pomo);
 
 test {
     _ = PomoRecord;

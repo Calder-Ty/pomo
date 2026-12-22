@@ -95,7 +95,7 @@ fn runServer(io: Io, config: Config) !void {
         if (poll_res == 0) continue; // Nothing to read/write
 
         // Signal FD
-        if (poll_fds[1].revents == linux.POLL.IN) alarm: {
+        if (poll_fds[1].revents == linux.POLL.IN) {
             // Handle the signal
             var read_buff: [10]linux.signalfd_siginfo = undefined;
             const n = linux.read(
@@ -110,30 +110,11 @@ fn runServer(io: Io, config: Config) !void {
             const siginfos = read_buff[0 .. n / @sizeOf(linux.signalfd_siginfo)];
             for (siginfos) |siginfo| {
                 if (siginfo.signo != @backingInt(linux.SIG.ALRM)) continue;
-                const alarm_cmd = config.alert orelse break :alarm;
+                const alarm_cmd = config.alert orelse break;
                 _ = try std.process.spawn(io, .{ .argv = alarm_cmd });
             }
-
             // Reset Timer
-            const t = timer orelse unreachable;
-            const now = Io.Timestamp.now(io, .real);
-            const status = t.status(now);
-            const secs: i64 = if (status.seconds_remaining > 0) secs: {
-                break :secs status.seconds_remaining;
-            } else secs: {
-                if (status.state == .working and status.sessions_complete % 4 != 0) {
-                    break :secs @truncate(@divFloor(t.short_nanoseconds, std.time.ns_per_s));
-                }
-                break :secs @truncate(@divFloor(t.long_nanoseconds, std.time.ns_per_s));
-            };
-            const itimerval: linux.itimerspec = .{
-                .it_value = .{ .sec = secs, .nsec = status.nanosecond_part },
-                .it_interval = .{ .sec = 0, .nsec = 0 },
-            };
-            const res = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
-            if (linux.errno(res) != .SUCCESS) {
-                log.warn("Unable to set Alarm: {t}", .{linux.errno(res)});
-            }
+            try timer.?.toggleState();
         }
 
         if (poll_fds[0].revents == linux.POLL.IN) {
@@ -168,36 +149,15 @@ fn runServer(io: Io, config: Config) !void {
                     _ = linux.write(cfd, "4", 1);
                     continue;
                 };
-                timer = .init(io, long, short);
 
+                timer = .init(long, short);
+                fds.sfd = try timer.?.start();
                 // Start the timer if requested
-                if (config.alert) |_| alert: {
-                    var mask = linux.sigemptyset();
-                    linux.sigaddset(&mask, linux.SIG.ALRM);
-                    // Set the handler for sigalarm
-                    err = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
-                    if (linux.errno(err) != .SUCCESS) {
-                        log.warn("Unable to set Alarm: {t}", .{linux.errno(err)});
-                        break :alert;
-                    }
-                    const sfd = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
-                    fds.sfd = @bitCast(@as(u32, @truncate(sfd)));
-                    // Create the Timer
-                    const now = Io.Timestamp.now(io, .real);
-                    const itimerval: linux.itimerspec = .{
-                        .it_value = .{ .sec = timer.?.status(now).seconds_remaining, .nsec = 0 },
-                        .it_interval = .{ .sec = 0, .nsec = 0 },
-                    };
-                    const res = linux.setitimer(@backingInt(linux.ITIMER.REAL), &itimerval, null);
-                    if (linux.errno(res) != .SUCCESS) {
-                        log.warn("Unable to set Alarm: {t}", .{linux.errno(res)});
-                    }
-                }
                 _ = linux.write(cfd, "0", 1);
             } else if (std.mem.eql(u8, "status", cmd)) {
                 log.debug("Recieved message {s}", .{msg_bfr});
                 if (timer) |t| {
-                    const status = t.status(Io.Timestamp.now(io, .real));
+                    const status = try t.status();
                     log.debug("{any}", .{status});
                     status.serialize(w) catch {
                         _ = w.write("-2") catch continue;
