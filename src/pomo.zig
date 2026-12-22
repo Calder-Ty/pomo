@@ -80,7 +80,7 @@ pub const PomoStatus = struct {
 
     pub fn serialize(self: @This(), writer: *std.Io.Writer) !void {
         try writer.print("{d} {d} {d}", .{
-            @intFromEnum(self.state),
+            @backingInt(self.state),
             self.seconds_remaining,
             self.sessions_complete,
         });

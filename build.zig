@@ -37,9 +37,7 @@ pub fn build(b: *std.Build) !void {
     b.installArtifact(exe);
 
     const exe_run = b.addRunArtifact(exe);
-    if (b.args) |args| {
-        exe_run.addArgs(args);
-    }
+    exe_run.addPassthruArgs();
     exe_run_step.dependOn(&exe_run.step);
 
     // Test suite
@@ -59,9 +57,9 @@ pub fn build(b: *std.Build) !void {
 
     const fmt = b.addFmt(.{
         .paths = &.{
-            "src/",
-            "build.zig",
-            "build.zig.zon",
+            .{ .src_path = .{ .sub_path = "src/", .owner = b } },
+            .{ .src_path = .{ .sub_path = "build.zig", .owner = b } },
+            .{ .src_path = .{ .sub_path = "build.zig.zon", .owner = b } },
         },
         .check = true,
     });
