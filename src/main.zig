@@ -3,15 +3,23 @@
 //! And Signal Handlers. I don't know if using a long running process is
 //! really worth it.
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const action: posix.Sigaction = .{
-        .handler = .{ .handler = &handle_interrupt },
+        .handler = .{ .handler = &handleInterrupt },
         .mask = @splat(0),
         .flags = 0,
     };
     posix.sigaction(posix.SIG.INT, &action, null);
-    try makeDaemon();
-    try runServer();
+    const config = readConfig();
+
+    try becomeDaemon();
+    try runServer(init.io, config);
+}
+
+export fn handleInterrupt(signal: linux.SIG) void {
+    _ = signal;
+    _ = linux.unlink(well_known_address);
+    linux.exit(1);
 }
 
 /// Make current process into a Daemon
@@ -19,137 +27,217 @@ pub fn main() !void {
 /// This is done by puting the process into the background,
 /// Removing controlling terminals, and rerouting the stdout/stderr
 /// to /dev/null
-fn makeDaemon() !void {
+pub fn becomeDaemon() error{InvalidFileNo}!void {
     // Become background process
-    if (try posix.fork() != 0) std.process.exit(0);
+    if (posix.errno(linux.fork()) != .SUCCESS) exit(0);
     _ = std.os.linux.setsid();
 
     // Not Session Leader
-    if (try posix.fork() != 0) std.process.exit(0);
+    if (posix.errno(linux.fork()) != .SUCCESS) exit(0);
     _ = umask(0);
-    try std.posix.chdir("/");
+    if (posix.errno(linux.chdir("/")) != .SUCCESS) exit(1);
 
     // Reroute STDOUT/STDERR to DEV NULL
-    std.posix.close(posix.STDIN_FILENO);
-    const fd = try posix.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+    _ = linux.close(posix.STDIN_FILENO);
+    const fd = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+    if (posix.errno(fd) != .SUCCESS) exit(1);
     if (fd != posix.STDIN_FILENO) {
         return error.InvalidFileNo;
     }
-    try std.posix.dup2(posix.STDIN_FILENO, posix.STDOUT_FILENO);
-    try std.posix.dup2(posix.STDIN_FILENO, posix.STDERR_FILENO);
+    if (posix.errno(linux.dup2(posix.STDIN_FILENO, posix.STDOUT_FILENO)) != .SUCCESS) exit(1);
+    if (posix.errno(linux.dup2(posix.STDIN_FILENO, posix.STDERR_FILENO)) != .SUCCESS) exit(1);
 }
 
-export fn handle_interrupt(signal: i32) void {
-    _ = signal;
-    posix.unlink(well_known_address) catch {};
-    posix.exit(1);
+fn readConfig() Config {
+    // TODO: Actually parse
+    return .{ .alert = &.{ "powershell.exe", "[System.Console]::Beep(500, 300)" } };
 }
 
 // TODO: Handle if linked to libc
 fn umask(mask: std.os.linux.mode_t) std.os.linux.mode_t {
-    return @as(std.os.linux.mode_t, std.os.linux.syscall1(.umask, mask));
+    return @as(u32, @truncate(std.os.linux.syscall1(.umask, mask)));
 }
 
-fn runServer() !void {
-    const fd = try posix.socket(AF.UNIX, SOCK.STREAM, 0);
+fn runServer(io: Io, config: Config) !void {
+    var err = linux.socket(AF.UNIX, SOCK.STREAM, 0);
+    if (posix.errno(err) != .SUCCESS) return error.FailedToOpenSocket;
+    const fd = @as(i32, @truncate(@as(isize, @bitCast(err))));
     var addr: linux.sockaddr.un = undefined;
     addr.family = AF.UNIX;
     @memset(&addr.path, 0);
     // TODO: Truncate well_known_address if it is longer
     @memcpy(addr.path[0..well_known_address.len], well_known_address[0..]);
 
-    try posix.bind(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
+    err = linux.bind(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr)));
+    if (posix.errno(err) != .SUCCESS) return error.FailedToBindToSocket;
     defer {
-        posix.close(fd);
-        posix.unlink(well_known_address) catch {
-            @panic("ERROR UNLINKING SOCKET!");
-        };
+        _ = linux.close(fd);
+        _ = linux.unlink(well_known_address);
     }
 
     log.debug("Listening on {s}...", .{well_known_address});
-    try posix.listen(fd, backlog);
+    err = linux.listen(fd, backlog);
+    if (posix.errno(err) != .SUCCESS) return error.FailedToListenOnSocket;
 
     var timer: ?pomo.PomoRecord = null;
+    var fds: FDs = .{ .socket = -1 };
 
     while (true) {
         defer @memset(msg_bfr[0..], 0);
-        const cfd = try posix.accept(fd, null, null, 0);
-        const stream = std.net.Stream{ .handle = cfd };
-        const writer = stream.writer();
+        err = linux.accept(fd, null, null);
+        if (posix.errno(err) != .SUCCESS) return error.AcceptFailure;
+        fds.socket = @truncate(@as(isize, @bitCast(err)));
+        defer _ = linux.close(fds.socket);
+        const stream: Io.File = .{ .handle = fds.socket, .flags = .{ .nonblocking = false } };
+        var writer = stream.writer(io, &res_bfr);
+        var w = &writer.interface;
         log.debug("Connection!", .{});
-        defer posix.close(cfd);
 
-        const n = posix.read(cfd, &msg_bfr) catch {
-            _ = posix.write(cfd, "-1") catch continue;
-            continue;
-        };
+        var poll_fds = fds.forPolling();
+        const poll_res = try posix.poll(&poll_fds, polling_timeout_ms);
+        if (posix.errno(err) != .SUCCESS) return error.PollError;
+        if (poll_res == 0) continue; // Nothing to read/write
 
-        // Handle the message
-        var tokens = std.mem.splitScalar(u8, msg_bfr[0..n], ' ');
-        const cmd = tokens.first();
-        if (std.mem.eql(u8, "start", cmd)) {
-            log.debug("Recieved Start Command", .{});
-            if (timer != null) {
-                _ = posix.write(cfd, "5") catch continue;
-                continue;
+        // Signal FD
+        if (poll_fds[1].revents == linux.POLL.IN) {
+            // Handle the signal
+            var read_buff: [10]linux.signalfd_siginfo = undefined;
+            const n = linux.read(
+                @as(linux.fd_t, fds.sfd),
+                @ptrCast(&read_buff),
+                10 * @sizeOf(linux.signalfd_siginfo),
+            );
+            if (linux.errno(n) != .SUCCESS) {
+                log.err("Could Not Read Signals: {t}", .{linux.errno(n)});
+                return error.SignalHandlingError;
             }
-            const long_str = tokens.next() orelse {
-                _ = posix.write(cfd, "1") catch continue;
+            const siginfos = read_buff[0 .. n / @sizeOf(linux.signalfd_siginfo)];
+            for (siginfos) |siginfo| {
+                if (siginfo.signo != @backingInt(linux.SIG.ALRM)) continue;
+                const alarm_cmd = config.alert orelse break;
+                _ = try std.process.spawn(io, .{ .argv = alarm_cmd });
+            }
+            // Reset Timer
+            try timer.?.toggleState();
+        }
+
+        if (poll_fds[0].revents == linux.POLL.IN) {
+            const cfd = poll_fds[0].fd;
+            const n = posix.read(cfd, &msg_bfr) catch {
+                _ = linux.write(cfd, "-1", 2);
                 continue;
             };
-            const short_str = tokens.next() orelse {
-                _ = posix.write(cfd, "2") catch continue;
-                continue;
-            };
-            const long = std.fmt.parseInt(i64, long_str, 10) catch {
-                _ = posix.write(cfd, "3") catch continue;
-                continue;
-            };
-            const short = std.fmt.parseInt(i64, short_str, 10) catch {
-                _ = posix.write(cfd, "4") catch continue;
-                continue;
-            };
-            timer = .init(long, short);
-            _ = posix.write(cfd, "0") catch continue;
-        } else if (std.mem.eql(u8, "status", cmd)) {
-            log.debug("Recieved message {s}", .{msg_bfr});
-            if (timer) |t| {
-                const status = t.status(std.time.timestamp());
-                log.debug("{any}", .{status});
-                status.serialize(writer) catch {
-                    _ = writer.write("-2") catch continue;
+
+            // Handle the message
+            var tokens = std.mem.splitScalar(u8, msg_bfr[0..n], ' ');
+            const cmd = tokens.first();
+            if (std.mem.eql(u8, "start", cmd)) {
+                log.debug("Recieved Start Command", .{});
+                if (timer != null) {
+                    _ = linux.write(cfd, "5", 1);
+                    continue;
+                }
+                const long_str = tokens.next() orelse {
+                    _ = linux.write(cfd, "1", 1);
                     continue;
                 };
-            } else {
-                _ = writer.write("-1") catch continue;
+                const short_str = tokens.next() orelse {
+                    _ = linux.write(cfd, "2", 1);
+                    continue;
+                };
+                const long = std.fmt.parseInt(i64, long_str, 10) catch {
+                    _ = linux.write(cfd, "3", 1);
+                    continue;
+                };
+                const short = std.fmt.parseInt(i64, short_str, 10) catch {
+                    _ = linux.write(cfd, "4", 1);
+                    continue;
+                };
+
+                timer = .init(long, short);
+                fds.sfd = try timer.?.start();
+                // Start the timer if requested
+                _ = linux.write(cfd, "0", 1);
+            } else if (std.mem.eql(u8, "status", cmd)) {
+                log.debug("Recieved message {s}", .{msg_bfr});
+                if (timer) |t| {
+                    const status = try t.status();
+                    log.debug("{any}", .{status});
+                    status.serialize(w) catch {
+                        _ = w.write("-2") catch continue;
+                        continue;
+                    };
+                    w.flush() catch continue;
+                } else {
+                    _ = w.write("-1") catch continue;
+                    w.flush() catch continue;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, "stop", cmd)) {
+                timer = null;
+                // TODO: Clear existing timers in the Kernel
+                _ = w.write("0") catch continue;
+                w.flush() catch continue;
                 continue;
+            } else if (std.mem.eql(u8, "kill", cmd)) {
+                break;
             }
-        } else if (std.mem.eql(u8, "stop", cmd)) {
-            timer = null;
-            _ = writer.write("0") catch continue;
-            continue;
-        } else if (std.mem.eql(u8, "kill", cmd)) {
-            break;
         }
     }
 }
 
+const Config = struct {
+    alert: ?Alert = null,
+};
+
+/// Struct for working with FD's
+const FDs = struct {
+    /// Socket for communication with the Daemon
+    socket: i32 = -1,
+    /// SignalFD used to lisen for Alarm
+    sfd: i32 = -1,
+
+    fn forPolling(self: *const FDs) [2]linux.pollfd {
+        return [2]linux.pollfd{ .{
+            .fd = self.socket,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }, .{
+            .fd = self.sfd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        } };
+    }
+};
+
+const Alert = []const []const u8;
+
+const pomo = @import("pomo.zig");
 const std = @import("std");
+
 const posix = std.posix;
 const linux = std.os.linux;
-const pomo = @import("pomo.zig");
+const Allocator = std.mem.Allocator;
+
 const well_known_address = "/tmp/.pomo";
+
 comptime {
     // TODO: Make 108 derived from comptime
     if (well_known_address.len > 108 - 1) @compileError("well_known_address is too long!");
 }
 
+const Io = std.Io;
 const SOCK = posix.SOCK;
 const AF = posix.AF;
+
 const backlog = 5;
 const message_limit = 100;
 var msg_bfr: [100]u8 = @splat(0);
+var res_bfr: [100]u8 = @splat(0);
 const log = std.log.scoped(.main);
+const polling_timeout_ms = 250;
+
+const exit = std.process.exit;
 
 test {
     _ = pomo.PomoRecord;
